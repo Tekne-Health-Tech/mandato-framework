@@ -132,10 +132,6 @@ class RuntimeSpecTest(unittest.TestCase):
             S.load_runtime(self.write(d))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FirstReclaimTest(unittest.TestCase):
     """The first step reclaims even when the host booted less than `reclaim_s` ago (monotonic clock near zero)."""
 
@@ -160,3 +156,7 @@ class FirstReclaimTest(unittest.TestCase):
         with mock.patch.object(W.time, "monotonic", return_value=5.0):
             w.step()
         self.assertTrue(any("reclaim_jobs" in s for s in w.conn.sql))
+
+
+if __name__ == "__main__":
+    unittest.main()
