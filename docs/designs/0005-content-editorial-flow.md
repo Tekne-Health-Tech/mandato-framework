@@ -46,7 +46,7 @@ The launch on 01/01/2027 needs this for the gabinete of Dra. Mayra: the press ad
 
 ## 4. Institutional checker and AI label (E1.2 hooks)
 
-- The checker is the pure library `packages/core-content` (mission E1.2a, mandato-pro#17): `checkInstitutional(draft, rules) → { ok, findings }`. Rules come from a new tenant block `content.institutional` (`campaign_numbers`, `campaign_terms`, `party_acronyms`), schema change in `tenant.schema.json`.
+- The checker is the pure library `packages/core-content` (mission E1.2a): `checkInstitutional(draft, rules) → { ok, findings }`. Rules come from a new tenant block `content.institutional` (`campaign_numbers`, `campaign_terms`, `party_acronyms`), schema change in `tenant.schema.json`.
 - The API runs it on submit and on publish, then calls `content_record_check` with `checker_version` (package version) and the findings. Findings hold rule, field and a 60-character excerpt of mandate C1 text, never anything else.
 - **Residual risk, stated:** the database trusts `api_rt` for the check result; a compromised API could record `ok`. Mitigation: `record_check` is granted to `api_rt` only (not to `authenticated`), and the publish worker (E1.3) re-runs the checker on the exact bundle text before writing it, failing closed.
 - `content_version` gains `ai_declared boolean not null default false` (C1). The `content` projection computes `ai_label = (ai_provenance_id is not null or ai_declared)`. The public renderers (portal E1.5, app E2.1) put `labels.ai_assisted` as the first line of the body. Image watermark and social-text export are E1.2b.
@@ -87,7 +87,7 @@ The staff web app does not exist yet (`apps/web`, Next.js per spec §3). v1 edit
 | E1.1a | `0006_core.sql`, contract Appendix B (0.1.2), DB tests 1–5, 7–9 | yes (`packages/db`, contracts) | this design Accepted |
 | E1.1b | API handlers §6 + API tests | yes (`core-api`, auth-adjacent) | E1.1a |
 | E1.1c | `apps/web` shell + editor §7 + Playwright smoke on demo tenant | yes (dependencies) | E1.1b |
-| E1.2a | checker library | no | — (mandato-pro#17) |
+| E1.2a | checker library | no | — |
 | E1.2b | tenant `content.institutional`, wiring, AI label render, image watermark, social text | yes (tenant schema) | E1.1b, E1.2a |
 | E1.3 | publish worker consuming `core.publish`, re-check, bundles | yes | E1.1a |
 
