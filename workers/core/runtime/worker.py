@@ -138,7 +138,7 @@ class Worker:
         self.alive_file = alive_file
         self.stopping = threading.Event()
         self.sleep = sleep or self.stopping.wait
-        self._last_reclaim = 0.0
+        self._last_reclaim = float("-inf")   # first step always reclaims, even right after host boot
         self.conn = None
         self.on_lease_lost = on_lease_lost
 
