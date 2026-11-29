@@ -25,9 +25,16 @@ permissions:
 jobs:
   gate:
     name: Claude review gate
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
+      # A skipped job counts as a passing required check on GitHub, so a draft
+      # fails here instead of being skipped. Marking the PR ready reruns it.
+      - name: Drafts are not reviewed
+        if: ${{ github.event.pull_request.draft }}
+        run: |
+          echo "Draft PR: mark it ready to run the review."
+          exit 1
+
       - name: Fork PRs need the maintainer
         if: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
