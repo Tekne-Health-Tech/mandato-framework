@@ -1,6 +1,6 @@
 # Design 0005 — Content model and editorial flow (E1.1, with the E1.2 hooks)
 
-Status: **Draft (v2)** · 2026-11-29 · Builds on designs 0001 (contracts), 0002 (staff auth) and 0004 (runtime). Owner: architecture backbone. v2 answers the Codex review `egm/0005/stage1-codex.md` (8 blockers, 6 should-fix); §12 maps each finding. Next step: stage-2 re-check.
+Status: **Draft (v3)** · 2026-11-29 · Builds on designs 0001 (contracts), 0002 (staff auth) and 0004 (runtime). Owner: architecture backbone. v2 answers the Codex review `egm/0005/stage1-codex.md` (§12); v3 answers the re-check `egm/0005/stage2-codex.md` (§13), and §13 overrides earlier sections where they differ. Next step: stage-3 check.
 
 ## 1. Problem
 
@@ -39,7 +39,7 @@ All functions follow §5.1. Every function first takes `select … for update` o
 
 | Function | Who | From → to | Notes |
 | --- | --- | --- | --- |
-| `content_create(type, fields…)` | `core.content.edit` | — → `draft` | Creates the item and version 1. `type` is fixed for the life of the item. `author_id = auth.uid()` |
+| `content_create(id, type, fields…)` | `core.content.edit` | — → `draft` | Creates the item and version 1. `type` is fixed for the life of the item. `author_id = auth.uid()` |
 | `content_save(id, expected_version, fields…)` | `core.content.edit` | `draft`, `in_review`, `approved` → `draft` | Creates version `n + 1`. `expected_version` must equal `current_version`, otherwise `version_conflict`. Clears `approver_id`, `approved_at` and `approved_check_id`. Refused on `published`, `withdrawn` and `archived` |
 | `content_submit(id, n, ai_declared)` | `core.content.edit` | `draft` → `in_review` | Runs `content_check_run(id, n)`. If the check has `block` findings, submit needs an override (§4.1). Figures without a source are a `block` finding |
 | `content_override(check_id, reason)` | `core.content.publish`, recent TOTP | — | Stores an immutable override record (§4.1) |
@@ -112,7 +112,7 @@ A test reads `pg_proc.proowner`, `proacl` and `proconfig` for each function, and
 - `GET /content?state=&type=&cause=` returns a list of id, type, state, title, updated_at and author.
 - `GET /content/:id` returns the current version, its latest check, its override if any, and the version history. There is no diff in v1.
 
-**Errors:** returned as RFC 9457 problems: `409 version_conflict`, `422 institutional_block`, `403 four_eyes`, `401 recent_totp_required` and `409 ai_label_channels_not_ready`.
+**Errors:** returned as RFC 9457 problems: `409 version_conflict`, `422 institutional_block`, `403 four_eyes`, `403 urn:mandato:error:reauth_required` (as in 0002) and `409 ai_label_channels_not_ready`.
 
 **Logging:** the API logs ids only, never bodies. It holds no function that records a check.
 
@@ -152,7 +152,7 @@ The chief of staff has low tech fluency, so the editor shows one primary action 
    - Publish is refused while channels are not ready.
    - An `ai_generated` media asset blocks publish.
    - The renderer test lives in E1.5 and E2.1.
-10. **Figures.** A figure without `source_url` blocks submit.
+10. **Figures.** Each of `source_id`, `source_url` and `reference_date` missing, empty or of the wrong type, and a malformed `figures` array, blocks submit.
 11. **Demo reset** (E0.6) seeds one item in each state, including one that was reopened, using synthetic text.
 
 ## 9. Lanes and missions
@@ -200,3 +200,86 @@ The chief of staff has low tech fluency, so the editor shows one primary action 
 | S13 | Audit vocabulary | Listed and seeded (§5.3) |
 | S14 | `published_at` | Kept from the first publication; `last_published_at` added (§3.2) |
 | N15–N17 | Notes | `auth.uid()` inside the function; contract `search_path` with full qualification; snapshot base kept |
+
+## 13. v3: answers to the stage-2 re-check (`egm/0005/stage2-codex.md`)
+
+### 13.1 Media snapshot and media writes (open 5, 9, new B6)
+
+- `content_version_media` stores a **copy** of every projected media field at save time: `media_id`, `position`, `storage_key`, `variants`, `width`, `height`, `sha256`, `bytes`, `alt_text`, `ai_generated`. The projection reads this copy, never `media_asset`. A later change to `media_asset` cannot alter a live bundle. Storage keys are content-addressed (`sha256`), so the stored object behind a snapshot never changes.
+- `media_asset` gains `ai_generated boolean not null default false`. It is set once at upload by `core.media_register(id, …, ai_generated)` and is immutable afterwards (trigger). Existing rows are backfilled as `false`, and audit logs the column like the others.
+- `api_rt` loses `insert`, `update` and `delete` on `media_asset` too. `media_register` inserts. `media_retire(id)` sets `deleted_at`, which hides the asset from new saves but does not touch live snapshots. Pulling a live image means withdrawing the item.
+
+### 13.2 Current check and override protocol (open 11, new B1)
+
+- The item keeps explicit references: `submitted_check_id`, `approved_check_id` and `published_check_id`. There is no "newest by time" rule. Lists order by `(created_at, id)`.
+- **Override protocol:**
+  1. When `content_submit` finds `block` findings, it **commits** the check, leaves the item in `draft`, and returns `422 institutional_block` with the `check_id`.
+  2. `content_override(check_id, reason)` stores the override bound to that check's `(content_id, content_sha256, rules_sha256)`.
+  3. A second `content_submit` runs a new check. It passes when every `block` finding is covered by an override with the same `content_sha256` and `rules_sha256`.
+  4. `content_publish` does the same. Any edit or rule change produces new hashes and voids the override.
+
+### 13.3 Settings the database reads (new B2, open 8)
+
+New table `core.content_setting` (C0, one row, `id = true`, owner `core_owner`, forced RLS, read by `api_rt` and `worker_c1`, written only by `migrator` through `mandato instance sync` from `tenant.yaml`). Its columns:
+
+| Column | Meaning |
+| --- | --- |
+| `ai_label_text` | from `labels.ai_assisted` |
+| `ai_label_text_approved` | `content.ai_label.legal_approved`, set by the operator after the gabinete's lawyer approves the wording |
+| `ai_label_channels_ready` | `content.ai_label.channels_ready`, set after the E1.5 and E2.1 renderer tests pass |
+| `require_role_for_types` | `jsonb` |
+| `rules_sha256` | hash of the active rule set |
+
+The tenant's campaign numbers, campaign terms and party acronyms become `institutional_rule` rows with `source = 'tenant'`, which the same sync replaces as a whole. The migration seeds the rows with `source = 'core'`.
+
+**When the configuration is absent:** the row exists with both flags `false`, an empty label text and only the core rules. Under those settings, AI-assisted items cannot be published, and everything else can.
+
+**Publish gate for AI items:** publish requires `ai_label_text_approved and ai_label_channels_ready`.
+
+### 13.4 Full contract for the new tables (open 9, new B3)
+
+Each of the five new tables follows the 0001 contract:
+
+- owner `core_owner`;
+- a class comment, which `check_columns` validates;
+- `force row level security` with an `owner_all` policy;
+- staff read through `staff_read` (aal2);
+- `worker_c1` read on the tables the publish worker needs (`content_version_cause`, `content_version_media`, `content_setting`);
+- the 0001 audit triggers;
+- no DML for `api_rt`.
+
+| Table | Class |
+| --- | --- |
+| `content_version_cause` | C1 |
+| `content_version_media` | C1 |
+| `institutional_rule` | C0 |
+| `content_check` | C1 |
+| `content_override` | C1 |
+
+A catalog test checks owner, comment, RLS flags, policies and grants for every table, using the same harness as `packages/db/test/grants.sh`.
+
+### 13.5 Migration backfill (new B4)
+
+The backfill runs inside `0006_core.sql`, in the same transaction, before the projection switch:
+
+1. Set `last_published_at = published_at` where `published_version is not null`.
+2. Copy `content_cause` into `content_version_cause`, and `content_media` joined to `media_asset` into `content_version_media`, for every existing version.
+3. Compare the counts before and after. Raise, and abort the migration, on any difference.
+
+A test builds a database at `0005`, inserts a published item with causes and media, migrates, and checks that the v2 bundle equals the v1 content.
+
+### 13.6 Text folding without extensions (new B5)
+
+No `unaccent`. `core.fold_text(text)` is an `immutable` SQL function. It applies `lower()` and then a fixed `translate()` map for Portuguese diacritics (áàâãä éêë íï óôõö úü ç and their upper-case forms). The shared vector file covers every mapped character. A clean-bootstrap test (`0001` to `0006` on an empty database) runs in CI.
+
+### 13.7 Remaining should-fix
+
+- **Tests added to §8 (open 12):**
+  - a direct call to `content_check_run` and to `content_override` from every role;
+  - stale `rules_sha256` and wrong-version checks;
+  - `update` and `delete` on `content_check` and `content_override`;
+  - mutation of `media_asset` after publish, where the bundle stays unchanged;
+  - the clean-bootstrap test;
+  - the backfill test.
+- **Rollout of projection v2 (new S3):** the first generation with `projection_version: 2` also raises `min_app_version` in the manifest to the first app build that reads v2. The manifest test checks that a v2 bundle never ships with the old minimum.
+- **Error and identifier fixes:** `reauth_required` (new S1), `content_create(id, …)` (new S2), and the full figure tests (new S4) are already folded into §3.1, §6 and §8.
