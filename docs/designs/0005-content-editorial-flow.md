@@ -1,102 +1,202 @@
 # Design 0005 — Content model and editorial flow (E1.1, with the E1.2 hooks)
 
-Status: **Draft (v1)** · 2026-11-29 · Builds on designs 0001 (contracts), 0002 (staff auth) and 0004 (runtime). Owner: architecture backbone. Next step: EGM stage-1 review by Codex (`egm/0005/stage1-codex.md`).
+Status: **Draft (v2)** · 2026-11-29 · Builds on designs 0001 (contracts), 0002 (staff auth) and 0004 (runtime). Owner: architecture backbone. v2 answers the Codex review `egm/0005/stage1-codex.md` (8 blockers, 6 should-fix); §12 maps each finding. Next step: stage-2 re-check.
 
 ## 1. Problem
 
-The tables for content exist since 0001 (`content_item`, `content_version`, `content_cause`, `media_asset`, `content_media`), and the `content` projection already publishes `content_version` number `published_version`. What is missing is the **flow**: today any holder of `core.content.edit` can `update core.content_item set state = 'published'` through the `edit_update` policy. Nothing enforces draft → review → approval → publication, nothing stops the author approving their own text (RF-P2 only has a row check on `approver_id`), the institutional checker (RF-P4) has nowhere to plug in, and the AI notice (RF-P3, ALECE Res. 792/2026 art. 5 §3) has no field for "the team used AI outside the platform".
+The tables for content exist since 0001 (`content_item`, `content_version`, `content_cause`, `media_asset`, `content_media`), and the `content` projection publishes `content_version` number `published_version`. What is missing is the **flow**. Today any holder of `core.content.edit` can `update core.content_item set state = 'published'` through the `edit_update` policy. Nothing enforces draft → review → approval → publication. Nothing stops an author approving their own text: RF-P2 has only a row check on `approver_id`. The institutional checker (RF-P4) has nowhere to plug in. The AI notice (RF-P3, ALECE Res. 792/2026 art. 5 §3) has no field for "the team used AI outside the platform".
 
-The launch on 01/01/2027 needs this for the gabinete of Dra. Mayra: the press advisor writes, the chief of staff or the deputy approves, the portal (E1.5) and the app (E2.1) read the published bundles (E1.3).
+The launch on 01/01/2027 needs this for the gabinete of Dra. Mayra. The press advisor writes, the chief of staff or the deputy approves, and the portal (E1.5) and the app (E2.1) read the published bundles (E1.3).
 
 ## 2. Constraints
 
-- **Only the database enforces the flow.** State, approver and published version change only inside `SECURITY DEFINER` transition functions. `api_rt` loses `UPDATE` on those columns. A client that calls the database directly cannot skip a step.
-- **Four eyes (RF-P2).** The approver cannot be the item's author nor the creator of the version being approved. Configurable per tenant only towards *stricter* (e.g. "only `parlamentar` approves `posicionamento`"), never to self-approval.
-- **Any edit voids approval.** Saving a new version of an `in_review` or `approved` item sends it back to `draft`.
-- **Institutional check (RF-P4)** runs on every submit and again at publish, over the exact version. `block` findings stop the flow; only a holder of `core.content.publish` can override, with a written reason, recorded in audit.
-- **AI notice (RF-P3).** `ai_label` is true when the version has `ai_provenance_id` (text from the platform's gateway) **or** the author declared AI use outside the platform. The declaration is a required yes/no on submit, not an optional checkbox. The label is prominent: the first line of the rendered body, not a footer.
-- **C1 only.** Content is C1. No citizen data enters this flow. Figures carry `source_id`, `source_url` and `reference_date` (0001 §6.4); a figure without a source blocks submit (the contested-figure rule: the base of every number is explicit).
-- **Publishing is outward-facing.** Approve and publish require a TOTP check in the last 15 minutes (`core.recent_totp`), like staff management in 0002.
+- **Only the database enforces the flow.** State, approval and the published snapshot change only inside `SECURITY DEFINER` transition functions (§5.1). `api_rt` has no DML on the content tables.
+- **The database also decides the institutional check.** The checker that gates the flow runs inside the database, over the exact version text, with rules stored in the database (§4). The API never asserts a check result. This follows design 0002: the API verifies, and the database enforces again.
+- **Four eyes (RF-P2).** The approver is `auth.uid()` inside the function. The approver is neither the item's author nor the creator of the version being approved. A tenant can make this stricter, never looser.
+- **Any edit voids approval**, and the item goes back to `draft`.
+- **The public sees only approved snapshots.** Every field that reaches the projection is versioned. Editing a correction never changes what is live (§3.2).
+- **AI notice.** `ai_label` is true when the version has `ai_provenance_id`, or when the author declared AI use outside the platform. The declaration is a required yes or no on submit. No channel may publish the item unless it shows the notice (§4.2).
+- **C1 only.** No citizen data enters this flow. Each figure carries `source_id`, `source_url` and `reference_date`. A figure without a source blocks submit, following the contested-figure rule that every number has an explicit base.
+- **Publishing faces outward.** Approve, publish, withdraw and override require a TOTP in the last 15 minutes (`core.recent_totp`).
 
 ## 3. State machine
 
 ```
-            save_version (new n)            submit(check ok | override)
-  draft ◄──────────────────────── in_review ◄──────────────── draft
-    │  ▲                              │ approve (4 eyes, recent TOTP)
-    │  └──── save_version ─────── approved
-    │                                 │ publish (recent TOTP, re-check)
-    │       ◄──── reopen (keeps live version) ──── published ──withdraw(reason)──► withdrawn
-    └─ archive ─► archived ◄──────── archive ◄──────────────────────┘
+           save (n+1)                     submit (check ok, or override)
+  draft ◄────────────── in_review ◄───────────────────────────── draft
+    ▲                       │ approve (4 eyes, recent TOTP)
+    ├────── save ────── approved
+    │                       │ publish (recent TOTP, fresh check of the same hash)
+    ├── reopen ─────── published ──────────────► withdrawn ──► archived
+    │  (old snapshot stays live)       withdraw
+    └─ archive (only if never published) ─► archived
+  withdraw is also allowed from any state while published_version is not null
 ```
 
-| Function (all `security definer`, `search_path = ''`, each writes one `audit.event`) | Who | From → to | Notes |
+### 3.1 Functions
+
+All functions follow §5.1. Every function first takes `select … for update` on the `content_item` row, then re-checks state, `current_version`, the caller's identity and status, the TOTP and the check, all inside the same transaction. Each writes one semantic `audit.event`; the row-trigger events from 0001 come on top of it.
+
+| Function | Who | From → to | Notes |
 | --- | --- | --- | --- |
-| `core.content_create(type, title, summary, body_md, figures, causes[], media[], ai_provenance_id, ai_declared)` | `core.content.edit` | — → `draft` | Creates item and version 1; `author_id = auth.uid()` |
-| `core.content_save(id, expected_version, …same fields)` | `core.content.edit` | `draft`, `in_review`, `approved` → `draft` | New version `n + 1`; `expected_version` must equal `current_version` (optimistic lock, `409` on mismatch); clears `approver_id` |
-| `core.content_record_check(id, n, checker_version, ok, findings jsonb)` | `api_rt` only | — | Stores the result of the E1.2 checker for version `n` (§4) |
-| `core.content_submit(id, n, ai_declared boolean, override_reason text)` | author or `core.content.edit` | `draft` → `in_review` | Needs a check row for `n`; if it has `block` findings, `override_reason` is required and the caller must hold `core.content.publish` |
-| `core.content_approve(id, n)` | `core.content.publish`, 4 eyes, recent TOTP | `in_review` → `approved` | `n = current_version`; sets `approver_id` |
-| `core.content_publish(id, n)` | `core.content.publish`, recent TOTP | `approved` → `published` | Needs a check row for `n` no older than the approval; sets `published_version = n`, `published_at = now()` (kept on republish of a correction); enqueues `core.publish` job |
-| `core.content_withdraw(id, reason)` | `core.content.publish` | `published` → `withdrawn` | Enqueues `core.publish`; the projection drops it on the next generation |
-| `core.content_reopen(id)` | `core.content.edit` | `published` → `draft` | Keeps `published_version` live (correction flow below) |
-| `core.content_archive(id)` | `core.content.publish` | `draft`, `withdrawn` → `archived` | Soft; nothing is deleted |
+| `content_create(type, fields…)` | `core.content.edit` | — → `draft` | Creates the item and version 1. `type` is fixed for the life of the item. `author_id = auth.uid()` |
+| `content_save(id, expected_version, fields…)` | `core.content.edit` | `draft`, `in_review`, `approved` → `draft` | Creates version `n + 1`. `expected_version` must equal `current_version`, otherwise `version_conflict`. Clears `approver_id`, `approved_at` and `approved_check_id`. Refused on `published`, `withdrawn` and `archived` |
+| `content_submit(id, n, ai_declared)` | `core.content.edit` | `draft` → `in_review` | Runs `content_check_run(id, n)`. If the check has `block` findings, submit needs an override (§4.1). Figures without a source are a `block` finding |
+| `content_override(check_id, reason)` | `core.content.publish`, recent TOTP | — | Stores an immutable override record (§4.1) |
+| `content_approve(id, n)` | `core.content.publish`, 4 eyes, recent TOTP | `in_review` → `approved` | `n = current_version`. Sets `approver_id`, `approved_at` and `approved_check_id`, which is the check used by submit |
+| `content_publish(id, n)` | `core.content.publish`, recent TOTP | `approved` → `published` | Runs a new check of version `n`. It must have the same `content_sha256` as the approved check and no unresolved `block` finding. Gate of §4.2. Sets `published_version = n` and `last_published_at = now()`; `published_at` is set only the first time. Enqueues `core.publish` |
+| `content_reopen(id)` | `core.content.edit` | `published` → `draft` | Keeps `published_version` live. Creates version `n + 1` as a copy to edit |
+| `content_withdraw(id)` | `core.content.publish`, recent TOTP | any state with `published_version is not null` → `withdrawn` | Clears `published_version` into `withdrawn_version` and enqueues `core.publish`. The next generation drops the item. Works on a reopened item too |
+| `content_archive(id)` | `core.content.publish` | `draft` (never published), `withdrawn` → `archived` | An item that has ever been published must be withdrawn first |
 
-**Corrections.** A `published` item is frozen: `content_save` refuses it. `core.content_reopen(id)` (`core.content.edit`) moves `published` → `draft` **and keeps `published_version`**, so the public keeps seeing the old version until the correction goes through the whole flow again. The projection condition therefore changes from `state = 'published'` to `published_version is not null and state not in ('withdrawn','archived') and deleted_at is null`. This is a projection contract change: 0001 Appendix B (0.1.2).
+### 3.2 Published snapshot (projection `content` v2)
 
-## 4. Institutional checker and AI label (E1.2 hooks)
+- Causes and media become per-version, in new tables `content_version_cause (content_id, n, cause_slug)` and `content_version_media (content_id, n, media_id, position)`. `content_save` writes them together with the text. The item-level `content_cause` and `content_media` are frozen: nothing writes them after `0006`, and they are kept only so the migration stays forward-only.
+- `type` cannot change after creation.
+- The projection reads **only** the version `published_version` and its per-version causes and media. Its row condition is `published_version is not null and deleted_at is null`. Its `updated_at` is `last_published_at`, never `content_item.updated_at`, so editorial activity does not move the bundle.
+- `published_at` is kept from the first publication, which also keeps the month partition stable. `last_published_at` orders corrections.
+- This is a contract change: 0001 gets Appendix B (contract 0.1.2), `content` gets `projection_version: 2`, and the JSON Schema, the signed demo fixture and `tests/demo-published.test.js` are updated, including a reopened item that still serves the old type, causes and media.
 
-- The checker is the pure library `packages/core-content` (mission E1.2a): `checkInstitutional(draft, rules) → { ok, findings }`. Rules come from a new tenant block `content.institutional` (`campaign_numbers`, `campaign_terms`, `party_acronyms`), schema change in `tenant.schema.json`.
-- The API runs it on submit and on publish, then calls `content_record_check` with `checker_version` (package version) and the findings. Findings hold rule, field and a 60-character excerpt of mandate C1 text, never anything else.
-- **Residual risk, stated:** the database trusts `api_rt` for the check result; a compromised API could record `ok`. Mitigation: `record_check` is granted to `api_rt` only (not to `authenticated`), and the publish worker (E1.3) re-runs the checker on the exact bundle text before writing it, failing closed.
-- `content_version` gains `ai_declared boolean not null default false` (C1). The `content` projection computes `ai_label = (ai_provenance_id is not null or ai_declared)`. The public renderers (portal E1.5, app E2.1) put `labels.ai_assisted` as the first line of the body. Image watermark and social-text export are E1.2b.
+## 4. Institutional check and AI notice (E1.2)
+
+### 4.1 Check inside the database
+
+- `core.institutional_rule` (C0, one row per rule) holds `kind` (`campaign_number`, `campaign_term`, `party_acronym`, `electoral_call`) and `pattern`. The electoral-call phrases are seeded by the migration. The campaign numbers, campaign terms and party acronyms come from the tenant block `content.institutional`, which is a change to the tenant schema. `mandato instance` writes them, and only the operator role can change them.
+- `content_check_run(id, n)` is a `SECURITY DEFINER` function that only `content_submit` and `content_publish` call; it has no direct grant. It normalizes the text with `unaccent` and lower-case, applies the rules with word-boundary regexes, and writes one immutable row to `core.content_check`.
+- `core.content_check` (C1) has the columns `id uuid`, `content_id`, `n`, `content_sha256`, `rules_sha256`, `checker_version`, `ok` (generated: true when there is no `block` finding), `findings` and `created_at`. `findings` is validated by a `check` constraint: an array of at most 50 items, each `{ rule, field, severity in ('block','warn'), excerpt }` with `length(excerpt) <= 60`. Rows are insert-only, and the current check of a version is the newest by `created_at`.
+- `content_sha256` is the hash of the canonical JSON of the version, covering title, summary, body, figures, causes, media ids and `ai_declared`.
+- `core.content_override` (C1, insert-only) has the columns `id`, `check_id`, `reason` (at most 500 characters), `by` and `created_at`. The reason lives here and nowhere else. `audit.event` records only the override id, the actor and the transition, because `audit.write` refuses free text by design.
+- **Parity with the editor.** The JS library `packages/core-content` (mission E1.2a) gives the editor instant feedback. One shared vector file, `packages/core-content/vectors/institutional-v1.json`, is run by the JS tests and by the database tests. The JS result is advisory only: the database result is the gate.
+
+### 4.2 AI notice, end to end
+
+- `content_version.ai_declared boolean not null default false`. The projection exposes `ai_label` and `ai_label_text`. The text is the tenant's `labels.ai_assisted`, so every channel renders the same words.
+- **Publish gate.** `content_publish` refuses an item with `ai_label = true` while the tenant flag `content.ai_label_channels_ready` is false. The operator sets that flag only after E1.5 (portal) and E2.1 (app) pass their renderer tests: the notice is the first visible line of the body, checked by Playwright on the demo tenant. Until then, AI-assisted items can be drafted and approved, but not published.
+- **Images.** In the MVP the platform does not generate images. A media asset marked `ai_generated` blocks publish until the image watermark lands (E1.2b).
+- **Social text.** The editor's "copy for social" button prepends the notice. This comes with E1.1c, because posting to social networks is done by hand.
+- **Wording.** The exact notice text is a question for the gabinete's lawyer, through the form for the legal team. The tenant default is "Conteúdo produzido com apoio de inteligência artificial e revisado pela equipe do mandato."
 
 ## 5. Schema changes (`0006_core.sql`, forward-only)
 
-- `revoke update on core.content_item from api_rt; grant update (deleted_at) …` is **not** granted either: every change goes through §3. `edit_update` policy on `content_item` is dropped; insert policy too (only `content_create` inserts). `content_version`, `content_cause`, `content_media`: insert and update only through the functions; the `edit_*` policies are dropped for them.
-- New table `core.content_check` (C1): `content_id`, `n`, `checker_version`, `ok`, `findings jsonb`, `override_reason`, `override_by`, `created_at`; PK (`content_id`, `n`, `created_at`).
-- `content_version.ai_declared`.
-- Tenant permission `core.content.approve` is **not** added: `core.content.publish` covers approve and publish (0001 seed already gives it to `parlamentar` and `chefe_gabinete`). Optional tenant rule `content.approval.require_role_for_types` (e.g. `{ posicionamento: parlamentar }`) checked inside `content_approve`.
-- Grants: functions executable by `api_rt`; nothing for `anon` or `authenticated`.
+### 5.1 Function rules
+
+Every new function follows these rules:
+
+- `owner to core_owner`;
+- `set search_path = pg_catalog, core, pg_temp`, the contract's convention, with every object fully qualified;
+- `revoke all on function … from public`;
+- `grant execute` only to `api_rt`, except `content_check_run`, which gets no grant at all.
+
+A test reads `pg_proc.proowner`, `proacl` and `proconfig` for each function, and calls each function as every runtime role (`anon`, `authenticated`, `api_rt`, `worker_c1`, `scheduler`, `migrator`) and with no JWT.
+
+### 5.2 Grants and policies
+
+- Revoke `insert`, `update` and `delete` from `api_rt` on `content_item`, `content_version`, `content_cause`, `content_media`, `content_version_cause`, `content_version_media`, `content_check` and `content_override`.
+- Drop the `edit_*` policies on these tables. The `staff_read` policies stay.
+- `content_check` and `content_override` get `force row level security`, owned by `core_owner`. Staff read them through `staff_read`, with `aal2`.
+
+### 5.3 New columns, tables and seeds
+
+- New columns on `content_item`: `approved_at`, `approved_check_id` (FK to `content_check`), `last_published_at` and `withdrawn_version`.
+- New column on `content_version`: `ai_declared`.
+- New tables: `content_version_cause`, `content_version_media`, `institutional_rule`, `content_check` and `content_override`.
+- New `audit.term` actions: `create`, `save`, `submit`, `override`, `approve`, `reopen` and `archive`. `publish` and `withdraw` already exist.
+- Optional tenant rule `content.approval.require_role_for_types`, for example `{ posicionamento: parlamentar }`, checked inside `content_approve`.
 
 ## 6. API (`packages/core-api`, staff only, `aal2`)
 
-`POST /content`, `PUT /content/:id` (save, `If-Match: <n>`), `POST /content/:id/submit|approve|publish|withdraw|reopen|archive`, `GET /content?state=&type=&cause=` (list: id, type, state, title, updated_at, author), `GET /content/:id` (current version + check + history of versions, no diff in v1). Errors as RFC 9457 problems (`409 version_conflict`, `422 institutional_block`, `403 four_eyes`, `401 recent_totp_required`). Bodies are logged by id only.
+**Routes:**
+- `POST /content`
+- `PUT /content/:id` saves the item, with `If-Match: <n>`.
+- `POST /content/:id/submit|override|approve|publish|reopen|withdraw|archive`
+- `GET /content?state=&type=&cause=` returns a list of id, type, state, title, updated_at and author.
+- `GET /content/:id` returns the current version, its latest check, its override if any, and the version history. There is no diff in v1.
+
+**Errors:** returned as RFC 9457 problems: `409 version_conflict`, `422 institutional_block`, `403 four_eyes`, `401 recent_totp_required` and `409 ai_label_channels_not_ready`.
+
+**Logging:** the API logs ids only, never bodies. It holds no function that records a check.
 
 ## 7. Back-office editor (E1.1c)
 
-The staff web app does not exist yet (`apps/web`, Next.js per spec §3). v1 editor: list by state, Markdown editor with preview, figure rows with required source fields, cause and media pickers, check panel with findings, the AI yes/no on submit, approve/publish buttons that ask for TOTP when stale. Accessible, works on a phone browser (the chief of staff has low tech fluency: one primary action per screen, words not icons). Separate lane because it adds the Next.js dependency (sensitive path).
+The staff web app does not exist yet. Per the spec it will be `apps/web`, on Next.js.
+
+**v1 editor:**
+- list by state;
+- Markdown editor with preview;
+- figure rows whose source fields are required;
+- cause and media pickers;
+- live advisory check from the JS library, plus the database check result after submit;
+- the AI yes or no question on submit;
+- approve and publish buttons that ask for the TOTP when it is stale;
+- "copy for social" with the notice.
+
+The chief of staff has low tech fluency, so the editor shows one primary action per screen and uses words instead of icons. It works in a phone browser. The editor is a separate lane because it adds the Next.js dependency, which is a sensitive path.
 
 ## 8. Tests (definition of done; each written to fail first)
 
-1. Direct `update core.content_item set state='published'` as `api_rt` fails.
-2. Author approving own item fails; creator of version `n` approving fails; a third user passes.
-3. `content_save` on `approved` returns it to `draft` and clears `approver_id`.
-4. Submit without a check row fails; with `block` findings and no override fails; override by a user without `core.content.publish` fails; override recorded in audit with reason.
-5. Publish with a check older than approval fails; publish with stale TOTP fails.
-6. Projection: `ai_label` true for provenance, true for `ai_declared`, false otherwise; withdrawn item absent after the next generation; reopened item keeps serving `published_version`.
-7. Figure without `source_url` blocks submit.
-8. Optimistic lock: two saves with the same `expected_version`, second gets `409`.
-9. Audit: every transition writes exactly one event with actor, item id, from/to state, no text body.
-10. Demo reset (E0.6) seeds one item in each state with synthetic text.
+1. **ACL, owner and `search_path`** of every new function, checked from the catalog. Every runtime role and the no-JWT case are refused, apart from the intended grant.
+2. **Direct DML refused.** `insert`, `update` and `delete` as `api_rt`, `authenticated` and `worker_c1` fail on every content table.
+3. **Identity checks.** The full matrix of invalid transitions. A suspended or removed user is refused, and so is a user at `aal1`. A stale TOTP is refused, and so is one dated in the future.
+4. **Four eyes.** The author approving is refused. The creator of version `n` approving is refused. A third user passes.
+5. **Concurrency** in two sessions: save against approve, approve against publish, reopen against publish, and two saves with the same `expected_version`. Each case ends in one consistent state or a clean `version_conflict`.
+6. **Check.**
+   - A submit with `block` findings and no override is refused.
+   - An override by a user without `core.content.publish` is refused.
+   - `audit.event` holds the override id, not the reason.
+   - A publish is refused when the text changed after approval (hash mismatch).
+   - The JS and SQL checkers agree on every shared vector.
+7. **Snapshot.** A reopened item keeps serving its old text, type, causes and media until the correction is published. `published_at` does not change on republish, and the month partition stays the same.
+8. **Withdraw** works from `published` and from a reopened `draft`. The next generation drops the item.
+9. **AI notice.**
+   - `ai_label` is true for content with AI provenance, true when `ai_declared`, and false otherwise.
+   - Publish is refused while channels are not ready.
+   - An `ai_generated` media asset blocks publish.
+   - The renderer test lives in E1.5 and E2.1.
+10. **Figures.** A figure without `source_url` blocks submit.
+11. **Demo reset** (E0.6) seeds one item in each state, including one that was reopened, using synthetic text.
 
 ## 9. Lanes and missions
 
 | Mission | Content | Sensitive | Depends on |
 | --- | --- | --- | --- |
-| E1.1a | `0006_core.sql`, contract Appendix B (0.1.2), DB tests 1–5, 7–9 | yes (`packages/db`, contracts) | this design Accepted |
-| E1.1b | API handlers §6 + API tests | yes (`core-api`, auth-adjacent) | E1.1a |
-| E1.1c | `apps/web` shell + editor §7 + Playwright smoke on demo tenant | yes (dependencies) | E1.1b |
-| E1.2a | checker library | no | — |
-| E1.2b | tenant `content.institutional`, wiring, AI label render, image watermark, social text | yes (tenant schema) | E1.1b, E1.2a |
-| E1.3 | publish worker consuming `core.publish`, re-check, bundles | yes | E1.1a |
+| E1.2a | JS checker library plus the shared vector file | no | — |
+| E1.1a | `0006_core.sql`, the in-database checker, Appendix B, projection v2, fixture, DB tests 1–11 | yes (`packages/db`, contracts) | this design Accepted; E1.2a vectors |
+| E1.1b | API handlers (§6) and API tests | yes (`core-api`) | E1.1a |
+| E1.1c | `apps/web` shell, the editor (§7), "copy for social", Playwright smoke | yes (dependencies) | E1.1b |
+| E1.2b | Image watermark and tenant `content.institutional` wiring in `mandato instance` | yes (tenant schema) | E1.1a |
+| E1.3 | Publish worker consuming `core.publish` into bundles | yes | E1.1a |
 
 ## 10. Declared for veto (technical choices, not product direction)
 
-- Override of `block` findings by a publisher with written reason, instead of a hard block. A hard block would stop legitimate texts that quote numbers like "Lei 22" in edge cases the checker misses.
-- TOTP within 15 minutes for approve and publish.
+- A publisher can override a `block` finding with a written reason, instead of a hard block.
+- A TOTP from the last 15 minutes is required for approve, publish, withdraw and override.
 - `reopen` keeps the old version live until the correction is published.
+- AI-assisted items cannot be published until the portal and the app show the notice.
 
 ## 11. Out of scope
 
-Scheduling a publication for a future time; diff view between versions; comments inside the editor; social-network posting (manual, with the exported text); agenda (E1.4).
+- Scheduled publication.
+- A diff view between versions.
+- Comments inside the editor.
+- Automatic posting to social networks.
+- The agenda (E1.4).
+
+## 12. Answers to the stage-1 review (`egm/0005/stage1-codex.md`)
+
+| # | Finding | v2 |
+| --- | --- | --- |
+| B1 | Owner and ACL of the functions | §5.1, test 1 |
+| B2 | `api_rt` can forge the check | Check runs inside the database (§4.1); there is no function that records a check |
+| B3 | Check after approval cannot be implemented | `approved_at`, `approved_check_id`, and the hash comparison at publish (§3.1) |
+| B4 | Transitions are not serialized | `for update` and re-validation in every function (§3.1), test 5 |
+| B5 | Reopen leaks type, causes and media | Per-version causes and media, fixed `type`, projection reads only the snapshot (§3.2) |
+| B6 | No urgent withdraw after reopen | Withdraw from any state while a version is live; archive needs withdraw first (§3.1), test 8 |
+| B7 | Override reason in audit | `content_override` holds the reason; audit holds the id (§4.1) |
+| B8 | No end-to-end gate for the AI notice | Publish gate on channel readiness, `ai_generated` media block, social copy, wording to the lawyer (§4.2) |
+| S9 | Residual grants and RLS | §5.2, test 2 |
+| S10 | Projection bump | `projection_version: 2`, fixture and tests (§3.2) |
+| S11 | Unbounded `content_check` | Closed shape, limits, `ok` generated, insert-only (§4.1) |
+| S12 | Security test matrix | §8 tests 1–3, 5, 6 |
+| S13 | Audit vocabulary | Listed and seeded (§5.3) |
+| S14 | `published_at` | Kept from the first publication; `last_published_at` added (§3.2) |
+| N15–N17 | Notes | `auth.uid()` inside the function; contract `search_path` with full qualification; snapshot base kept |
