@@ -132,5 +132,31 @@ class RuntimeSpecTest(unittest.TestCase):
             S.load_runtime(self.write(d))
 
 
+class FirstReclaimTest(unittest.TestCase):
+    """The first step reclaims even when the host booted less than `reclaim_s` ago (monotonic clock near zero)."""
+
+    def test_first_step_reclaims_right_after_boot(self):
+        from unittest import mock
+        from workers.core.runtime import worker as W
+
+        class Reg:
+            def queues(self, pool):
+                return ["rt.ok"]
+
+        class Conn:
+            def __init__(self):
+                self.sql = []
+
+            def run(self, sql, **kw):
+                self.sql.append(sql)
+                return [[0]] if "reclaim_jobs" in sql else []
+
+        w = W.Worker(Reg(), "c1", "unused", alive_file=None)
+        w.conn = Conn()
+        with mock.patch.object(W.time, "monotonic", return_value=5.0):
+            w.step()
+        self.assertTrue(any("reclaim_jobs" in s for s in w.conn.sql))
+
+
 if __name__ == "__main__":
     unittest.main()
