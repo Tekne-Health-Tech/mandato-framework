@@ -1,6 +1,15 @@
 name: Claude review
 # Automatic review with Claude Code on the maintainer's Claude subscription
 # (secret CLAUDE_CODE_OAUTH_TOKEN, made with `claude setup-token`).
+# The job ("Claude review") publishes its verdict as a separate check run,
+# "Claude review gate", which the main ruleset requires. Its states:
+#   success          ordinary paths, zero Important findings -> auto-merge
+#   action_required  "Aguardando merge do mantenedor": sensitive path, draft
+#                    or fork; blocks merging without showing as a failure
+#   failure          Important findings open
+# If the job breaks before publishing, the check never appears and GitHub
+# keeps waiting for it (fail closed). neutral/skipped are NOT used: GitHub
+# counts them as passing.
 # The "Claude review gate" check passes only when:
 #   - the PR touches no sensitive path (same list as .claude/approvals.yml), and
 #   - the review found no Important issue (criteria: REVIEW.md, AGENTS.md).
@@ -21,26 +30,38 @@ permissions:
   contents: read
   pull-requests: write
   issues: read
+  checks: write
 
 jobs:
   gate:
-    name: Claude review gate
-    if: ${{ !github.event.pull_request.draft }}
+    name: Claude review
     runs-on: ubuntu-latest
     steps:
-      - name: Fork PRs need the maintainer
-        if: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+      # A skipped job counts as a passing required check on GitHub, so drafts
+      # and forks publish "action_required" instead of being skipped.
+      - name: Drafts and forks wait for the maintainer
+        id: precheck
+        env:
+          DRAFT: ${{ github.event.pull_request.draft }}
+          FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
-          echo "PR from a fork: maintainer review required."
-          exit 1
+          if [ "$DRAFT" = "true" ]; then
+            echo "skip_review=draft" >> "$GITHUB_OUTPUT"
+          elif [ "$FORK" = "true" ]; then
+            echo "skip_review=fork" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip_review=" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: ${{ steps.precheck.outputs.skip_review == '' }}
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Fetch PR head (objects only)
+        if: ${{ steps.precheck.outputs.skip_review == '' }}
         env:
           NUMBER: ${{ github.event.pull_request.number }}
           SERVER: ${{ github.server_url }}
@@ -48,6 +69,7 @@ jobs:
         run: git fetch --no-tags "$SERVER/$REPO.git" "+refs/pull/$NUMBER/head:refs/remotes/pr/head"
 
       - name: Sensitive paths need the maintainer
+        if: ${{ steps.precheck.outputs.skip_review == '' }}
         id: paths
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -63,6 +85,7 @@ jobs:
           fi
 
       - name: Review
+        if: ${{ steps.precheck.outputs.skip_review == '' }}
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -81,14 +104,39 @@ jobs:
             {"important": <number of Important findings>, "summary": "<one sentence>"}
           claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment,Read,Grep,Glob,Write(claude-verdict.json),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"'
 
-      - name: Gate
+      - name: Publish the gate check
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          SKIP: ${{ steps.precheck.outputs.skip_review }}
           SENSITIVE: ${{ steps.paths.outputs.sensitive }}
         run: |
-          test -f claude-verdict.json || { echo "No verdict written: failing closed."; exit 1; }
-          cat claude-verdict.json
-          important=$(jq -r '.important' claude-verdict.json)
-          { echo "### Claude review"; jq -r '"Important findings: \(.important). \(.summary)"' claude-verdict.json; } >> "$GITHUB_STEP_SUMMARY"
-          [ "$important" = "0" ] || { echo "Important findings open."; exit 1; }
-          [ "$SENSITIVE" = "false" ] || { echo "Sensitive paths: maintainer must merge."; exit 1; }
-          echo "Gate passed."
+          wait="Aguardando merge do mantenedor"
+          if [ "$SKIP" = "draft" ]; then
+            conclusion=action_required; title="Rascunho: ainda não revisado"
+            summary="A revisão roda quando o PR for marcado como pronto (Ready for review)."
+          elif [ "$SKIP" = "fork" ]; then
+            conclusion=action_required; title="$wait"
+            summary="PR vindo de fork: não é revisado automaticamente. O mantenedor lê e faz o merge com bypass."
+          else
+            test -f claude-verdict.json || { echo "No verdict written: failing closed."; exit 1; }
+            cat claude-verdict.json
+            important=$(jq -r '.important' claude-verdict.json)
+            review=$(jq -r '"Revisão do Claude: \(.important) achado(s) grave(s). \(.summary)"' claude-verdict.json)
+            if [ "$important" != "0" ]; then
+              conclusion=failure; title="Achados graves na revisão"
+              summary="$review Veja os comentários no código. Um agente corrige e envia de novo."
+            elif [ "$SENSITIVE" != "false" ]; then
+              conclusion=action_required; title="$wait"
+              summary="$review O PR toca caminho sensível (CI, regras, licença, dependências, contratos, banco ou cripto), então não entra sozinho. Ação: abrir o PR no navegador e fazer o merge com bypass."
+            else
+              conclusion=success; title="Aprovado pela revisão do Claude"
+              summary="$review Entra sozinho quando o CI obrigatório ficar verde."
+            fi
+          fi
+          { echo "### $title"; echo "$summary"; } >> "$GITHUB_STEP_SUMMARY"
+          jq -n --arg sha "$HEAD_SHA" --arg url "$PR_URL" --arg c "$conclusion" --arg t "$title" --arg s "$summary" \
+            '{name: "Claude review gate", head_sha: $sha, details_url: $url, status: "completed", conclusion: $c, output: {title: $t, summary: $s}}' \
+            | gh api -X POST "repos/$REPO/check-runs" --input - --jq '.html_url'
