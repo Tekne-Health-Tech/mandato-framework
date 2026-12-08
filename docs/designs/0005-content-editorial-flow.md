@@ -1,6 +1,6 @@
 # Design 0005 — Content model and editorial flow (E1.1, with the E1.2 hooks)
 
-Status: **Accepted (v4)** · 2026-11-29 · Builds on designs 0001 (contracts), 0002 (staff auth) and 0004 (runtime). Owner: architecture backbone. v2 answers the Codex review `egm/0005/stage1-codex.md` (§12); v3 answers the re-check `egm/0005/stage2-codex.md` (§13); v4 closes the two blockers of the final check `egm/0005/stage3-codex.md` (§14). The stopping rule was reached: the implementation review verifies §14 and the stage-3 "verify at implementation" list. Later sections override earlier ones where they differ.
+Status: **Accepted (v4)** · 2026-11-29 · Builds on designs 0001 (contracts), 0002 (staff auth) and 0004 (runtime). Owner: architecture backbone. v2 answers the Codex review `egm/0005/stage1-codex.md` (§12); v3 answers the re-check `egm/0005/stage2-codex.md` (§13); v4 closes the two blockers of the final check `egm/0005/stage3-codex.md` (§14). The stopping rule was reached: the implementation review verifies §14 and the stage-3 "verify at implementation" list. Later sections override earlier ones where they differ. The design reviews are kept in the private repository.
 
 ## 1. Problem
 
