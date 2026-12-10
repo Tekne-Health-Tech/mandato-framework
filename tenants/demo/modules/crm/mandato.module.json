@@ -1,0 +1,31 @@
+{
+  "id": "tekne.crm",
+  "short": "crm",
+  "version": "0.1.0",
+  "requires_framework": "^0.1.0",
+  "requires_modules": [],
+  "data_classes": ["C1", "C2"],
+  "roles": [
+    { "id": "tekne.crm.attendant", "label": "Atendimento" },
+    { "id": "tekne.crm.advisor", "label": "Assessoria" },
+    { "id": "tekne.crm.privacy_officer", "label": "Encarregado de dados" }
+  ],
+  "permissions": [
+    { "id": "tekne.crm.contact.read", "roles": ["tekne.crm.attendant", "tekne.crm.advisor", "tekne.crm.privacy_officer", "chefe_gabinete", "parlamentar"] },
+    { "id": "tekne.crm.contact.edit", "roles": ["tekne.crm.attendant", "tekne.crm.advisor", "chefe_gabinete"] },
+    { "id": "tekne.crm.interaction.write", "roles": ["tekne.crm.attendant", "tekne.crm.advisor", "chefe_gabinete"] },
+    { "id": "tekne.crm.request.edit", "roles": ["tekne.crm.attendant", "tekne.crm.advisor", "chefe_gabinete"] },
+    { "id": "tekne.crm.request.assign", "roles": ["tekne.crm.advisor", "chefe_gabinete"] },
+    { "id": "tekne.crm.dashboard.read", "roles": ["tekne.crm.advisor", "chefe_gabinete", "parlamentar"] },
+    { "id": "tekne.crm.contact.export", "roles": ["tekne.crm.privacy_officer", "chefe_gabinete"] },
+    { "id": "tekne.crm.subject_rights", "roles": ["tekne.crm.privacy_officer", "chefe_gabinete"] },
+    { "id": "tekne.crm.admin", "roles": ["chefe_gabinete"] }
+  ],
+  "migrations": "db/migrations",
+  "worker": "worker/crm",
+  "retention": [
+    { "table": "interaction", "days": 1825 },
+    { "table": "request_event", "days": 1825 }
+  ],
+  "data_subject": "worker/crm"
+}

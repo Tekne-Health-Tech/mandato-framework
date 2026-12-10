@@ -4,9 +4,9 @@ Status: **Accepted (v4)** · 2026-11-29 · Builds on designs 0001 (contracts), 0
 
 ## 1. Problem
 
-The tables for content exist since 0001 (`content_item`, `content_version`, `content_cause`, `media_asset`, `content_media`), and the `content` projection publishes `content_version` number `published_version`. What is missing is the **flow**. Today any holder of `core.content.edit` can `update core.content_item set state = 'published'` through the `edit_update` policy. Nothing enforces draft → review → approval → publication. Nothing stops an author approving their own text: RF-P2 has only a row check on `approver_id`. The institutional checker (RF-P4) has nowhere to plug in. The AI notice (RF-P3, ALECE Res. 792/2026 art. 5 §3) has no field for "the team used AI outside the platform".
+The tables for content exist since 0001 (`content_item`, `content_version`, `content_cause`, `media_asset`, `content_media`), and the `content` projection publishes `content_version` number `published_version`. What is missing is the **flow**. Today any holder of `core.content.edit` can `update core.content_item set state = 'published'` through the `edit_update` policy. Nothing enforces draft → review → approval → publication. Nothing stops an author approving their own text: RF-P2 has only a row check on `approver_id`. The institutional checker (RF-P4) has nowhere to plug in. The AI notice (RF-P3, a legislative-house rule that AI-assisted texts must say so) has no field for "the team used AI outside the platform".
 
-The launch on 01/01/2027 needs this for the gabinete of Dra. Mayra. The press advisor writes, the chief of staff or the deputy approves, and the portal (E1.5) and the app (E2.1) read the published bundles (E1.3).
+The first production instance needs this at launch. The press advisor writes, the chief of staff or the deputy approves, and the portal (E1.5) and the app (E2.1) read the published bundles (E1.3).
 
 ## 2. Constraints
 

@@ -41,8 +41,11 @@ const FORBIDDEN = [
 ];
 export function forbiddenStatements(sql) {
   const code = sql.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/'(?:[^']|'')*'/g, "''")
-    .replace(/\breferences\s+core\.\w+\s*\(\s*id\s*\)/gi, 'references ok')   // FK to a core id column is allowed (§7.2)
-    .replace(/\bexecute\s+function\s+audit\.row_trigger\s*\(\s*\)/gi, 'execute ok');   // the audit row trigger (design 0003 §6.4)
+    .replace(/\breferences\s+core\.\w+\s*\(\s*(id|ibge_code)\s*\)/gi, 'references ok')   // FK to a referenceable core column (§7.2, Appendix A)
+    .replace(/\bexecute\s+function\s+audit\.row_trigger\s*\(\s*\)/gi, 'execute ok')   // the audit row trigger (design 0003 §6.4)
+    // Staff checks a module may call in its policies and trigger functions (design 0006 §3). They are SECURITY DEFINER
+    // in core and read only the caller's own JWT claims and role rows; the module gains no rights in core by naming them.
+    .replace(/\bcore\.(has_permission|is_staff|recent_totp)\s*\(/gi, 'staff_check(');
   return FORBIDDEN.filter(([re]) => re.test(code)).map(([, why]) => why);
 }
 
@@ -97,8 +100,46 @@ export function bootstrap(db, tenantDir, superuser = process.env.PGUSER || 'post
       grant ${role} to migrator;
       grant usage on schema audit to ${role};
       grant execute on function audit.row_trigger() to ${role};   -- module tables carry the audit trigger (design 0003 §6.4)
-      grant usage on schema ${'mod_' + m.short} to audit_owner;    -- audit.write resolves the entity name; no table rights`);
+      grant usage on schema ${'mod_' + m.short} to audit_owner;    -- audit.write resolves the entity name; no table rights
+      grant usage on schema core to ${role};                        -- name resolution only: rights below are per column
+      ${REFERENCEABLE.map((r) => `grant references (${r.column}) on core.${r.table} to ${role};`).join('\n      ')}`);
   }
+  syncModules(db, tenantDir, superuser);
+}
+
+// §7.2 and Appendix A: the core columns a module table may reference. Kept short on purpose; add a column here
+// only together with its Appendix A `ref` mark.
+const REFERENCEABLE = [{ table: 'app_user', column: 'id' }, { table: 'municipality', column: 'ibge_code' }];
+
+// §7.2 boot step "sync role and permission rows from manifests" (design 0006 §3): every enabled module gets its
+// module_registry row, its roles and permissions, and exactly the grants its manifest lists. A grant the manifest no
+// longer lists is removed, so narrowing a manifest narrows access. A module left out of tenant.yaml is disabled, and
+// core.has_role then ignores its roles. Seed-style write: one transaction, triggers off, as superuser.
+function syncModules(db, tenantDir, superuser) {
+  const mods = manifests(tenantDir);
+  const stmts = ['begin;', 'set local session_replication_role = replica;'];
+  for (const m of mods) {
+    stmts.push(`insert into core.module_registry (module_id, short, version, enabled) values (${lit(m.id)}, ${lit(m.short)}, ${lit(m.version)}, true)
+      on conflict (module_id) do update set short = excluded.short, version = excluded.version, enabled = true, updated_at = now();`);
+    for (const r of m.roles ?? []) stmts.push(`insert into core.role (id, label, module_id) values (${lit(r.id)}, ${lit(r.label)}, ${lit(m.id)})
+      on conflict (id) do update set label = excluded.label, updated_at = now() where core.role.module_id = ${lit(m.id)};`);
+    for (const p of m.permissions ?? []) stmts.push(`insert into core.permission (id, label, module_id) values (${lit(p.id)}, ${lit(p.id)}, ${lit(m.id)})
+      on conflict (id) do nothing;`);
+    const pairs = (m.permissions ?? []).flatMap((p) => p.roles.map((r) => `(${lit(r)}, ${lit(p.id)})`));
+    stmts.push(`delete from core.role_permission rp using core.permission p where p.id = rp.permission_id and p.module_id = ${lit(m.id)}
+      ${pairs.length ? `and (rp.role_id, rp.permission_id) not in (${pairs.join(', ')})` : ''};`);
+    if (pairs.length) stmts.push(`insert into core.role_permission (role_id, permission_id) values ${pairs.join(', ')} on conflict do nothing;`);
+  }
+  const ids = mods.map((m) => lit(m.id));
+  stmts.push(`update core.module_registry set enabled = false, updated_at = now() where enabled${ids.length ? ` and module_id not in (${ids.join(', ')})` : ''};`);
+  stmts.push('commit;');
+  psql(db, superuser, stmts.join('\n'));
+}
+
+function manifests(tenantDir) {
+  const { config } = loadTenant(tenantDir);
+  return config.modules.filter((m) => !m.id.startsWith('core.'))
+    .map((m) => JSON.parse(readFileSync(join(tenantDir, 'modules', m.id.split('.')[1], 'mandato.module.json'), 'utf8')));
 }
 
 /** Every migration this tenant's history must hold, with its file hash: core, then each enabled module (design 0004 §8,

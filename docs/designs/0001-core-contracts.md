@@ -137,7 +137,7 @@ parliamentarian:
   public_name: "Dep. Exemplo"
   pronoun_style: neutral           # neutral | feminine | masculine (UI copy only)
 locale: pt-BR
-timezone: America/Fortaleza        # also the timezone of every cron expression
+timezone: America/Sao_Paulo        # also the timezone of every cron expression
 causes:                            # becomes `core.cause` rows; colors never encode causes
   - { slug: saude, name: "Saúde", icon: stethoscope }
 theme: theme/tokens.json           # path in the config repo; validated by tokens.schema.json
