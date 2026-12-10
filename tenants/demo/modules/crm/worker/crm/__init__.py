@@ -22,7 +22,16 @@ EXPORT_SQL = {
     "consent": "select purpose, channel, given_at, withdrawn_at from mod_crm.consent_record where contact_id = :id",
     "interactions": "select channel, occurred_at, pii_summary from mod_crm.interaction where contact_id = :id",
     "requests": "select id, category, status, opened_at, closed_at, pii_detail from mod_crm.request where contact_id = :id",
+    "request_events": "select e.request_id, e.kind, e.from_status, e.to_status, e.at, e.pii_note from mod_crm.request_event e"
+                      " join mod_crm.request r on r.id = e.request_id where r.contact_id = :id",
+    "organizations": "select o.name, o.kind, l.created_at from mod_crm.contact_organization l"
+                     " join mod_crm.organization o on o.id = l.organization_id where l.contact_id = :id",
 }
+
+
+# Both hooks take the runtime's database handle as a second argument; the frozen contract in design 0001 §7.1 names
+# only subject_ref (design 0006 §5). subject_ref is one contact id. Callers run them inside ctx.tx(), under the
+# job's C2 lease, so every write is audited with the job as actor.
 
 
 def export(subject_ref: str, db: Any) -> dict[str, list]:

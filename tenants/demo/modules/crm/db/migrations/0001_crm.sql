@@ -55,13 +55,17 @@ comment on column mod_crm.organization.created_at is 'class=C1';
 comment on column mod_crm.organization.updated_at is 'class=C1';
 
 create table mod_crm.contact_organization (
+  id              uuid        not null default gen_random_uuid() primary key,
   contact_id      uuid        not null references mod_crm.contact(id) on delete cascade,
   organization_id uuid        not null references mod_crm.organization(id) on delete restrict,
   created_at      timestamptz not null default now(),
   updated_at      timestamptz not null default now(),
-  primary key (contact_id, organization_id)
+  unique (contact_id, organization_id)
 );
-comment on table mod_crm.contact_organization is 'class=C1';
+-- A link can reveal a union, religious or political affiliation, so the table is C2 and the audit trail keys it by
+-- its own id, not by the pair of ids.
+comment on table mod_crm.contact_organization is 'class=C2';
+comment on column mod_crm.contact_organization.id is 'class=C1';
 comment on column mod_crm.contact_organization.contact_id is 'class=C1';
 comment on column mod_crm.contact_organization.organization_id is 'class=C1';
 comment on column mod_crm.contact_organization.created_at is 'class=C1';
@@ -162,12 +166,12 @@ comment on column mod_crm.request_event.created_at is 'class=C1';
 comment on column mod_crm.request_event.updated_at is 'class=C1';
 
 -- ---------------------------------------------------------------- guards
--- Changing who a request is assigned to needs tekne.crm.request.assign, not only request.edit. Invoker rights:
+-- Any change to who a request is assigned to, clearing it included, needs tekne.crm.request.assign, not only
+-- request.edit. Invoker rights:
 -- the check runs as the caller, every name is schema-qualified.
 create function mod_crm.request_assign_guard() returns trigger language plpgsql as $$
 begin
   if new.assignee_id is distinct from (case when tg_op = 'UPDATE' then old.assignee_id end)
-     and new.assignee_id is not null
      and current_user = 'api_rt'
      and not core.has_permission('tekne.crm.request.assign') then
     raise exception 'tekne.crm: assigning a request needs tekne.crm.request.assign';
@@ -176,6 +180,12 @@ begin
 end $$;
 create trigger assign_guard before insert or update of assignee_id on mod_crm.request
   for each row execute function mod_crm.request_assign_guard();
+
+-- True when the contact exists and is not erased. Invoker rights: the caller's own read policy applies, so a caller
+-- who cannot read the contact cannot link to it either.
+create function mod_crm.contact_is_active(p_contact uuid) returns boolean language sql stable as $$
+  select exists (select 1 from mod_crm.contact c where c.id = p_contact and c.status = 'active')
+$$;
 
 -- ---------------------------------------------------------------- row level security
 alter table mod_crm.contact enable row level security;              alter table mod_crm.contact force row level security;
@@ -198,32 +208,49 @@ create policy staff_update on mod_crm.organization for update to api_rt
   using (core.has_permission('tekne.crm.contact.edit')) with check (core.has_permission('tekne.crm.contact.edit'));
 
 create policy staff_read on mod_crm.contact_organization for select to api_rt using (core.has_permission('tekne.crm.contact.read'));
-create policy staff_insert on mod_crm.contact_organization for insert to api_rt with check (core.has_permission('tekne.crm.contact.edit'));
+create policy staff_insert on mod_crm.contact_organization for insert to api_rt
+  with check (core.has_permission('tekne.crm.contact.edit') and mod_crm.contact_is_active(contact_id));
 create policy staff_delete on mod_crm.contact_organization for delete to api_rt using (core.has_permission('tekne.crm.contact.edit'));
 
 create policy staff_read on mod_crm.consent_record for select to api_rt using (core.has_permission('tekne.crm.contact.read'));
-create policy staff_insert on mod_crm.consent_record for insert to api_rt with check (core.has_permission('tekne.crm.contact.edit') and withdrawn_at is null);
+create policy staff_insert on mod_crm.consent_record for insert to api_rt
+  with check (core.has_permission('tekne.crm.contact.edit') and withdrawn_at is null and mod_crm.contact_is_active(contact_id));
 create policy staff_withdraw on mod_crm.consent_record for update to api_rt
-  using (core.has_permission('tekne.crm.contact.edit') and withdrawn_at is null) with check (withdrawn_at is not null);
+  using (core.has_permission('tekne.crm.contact.edit') and withdrawn_at is null) with check (withdrawn_at is not null and withdrawn_at <= now());
 
 create policy staff_read on mod_crm.interaction for select to api_rt using (core.has_permission('tekne.crm.contact.read'));
-create policy staff_insert on mod_crm.interaction for insert to api_rt with check (core.has_permission('tekne.crm.interaction.write'));
+create policy staff_insert on mod_crm.interaction for insert to api_rt
+  with check (core.has_permission('tekne.crm.interaction.write') and author_id = auth.uid() and mod_crm.contact_is_active(contact_id));
 
 create policy staff_read on mod_crm.request for select to api_rt using (core.has_permission('tekne.crm.contact.read'));
-create policy staff_insert on mod_crm.request for insert to api_rt with check (core.has_permission('tekne.crm.request.edit'));
+create policy staff_insert on mod_crm.request for insert to api_rt
+  with check (core.has_permission('tekne.crm.request.edit') and (contact_id is null or mod_crm.contact_is_active(contact_id)));
 create policy staff_update on mod_crm.request for update to api_rt
-  using (core.has_permission('tekne.crm.request.edit')) with check (core.has_permission('tekne.crm.request.edit'));
+  using (core.has_permission('tekne.crm.request.edit'))
+  with check (core.has_permission('tekne.crm.request.edit') and (pii_detail is null or contact_id is null or mod_crm.contact_is_active(contact_id)));
 
 create policy staff_read on mod_crm.request_event for select to api_rt using (core.has_permission('tekne.crm.contact.read'));
-create policy staff_insert on mod_crm.request_event for insert to api_rt with check (core.has_permission('tekne.crm.request.edit'));
+create policy staff_insert on mod_crm.request_event for insert to api_rt
+  with check (core.has_permission('tekne.crm.request.edit') and actor_id = auth.uid()
+              and (pii_note is null or not exists (select 1 from mod_crm.request r where r.id = request_id
+                                                     and r.contact_id is not null and not mod_crm.contact_is_active(r.contact_id))));
 
 -- data-subject hook (export and erase), C2 pool only
-create policy subject_hook on mod_crm.contact for all to worker_c2 using (true) with check (true);
-create policy subject_hook on mod_crm.consent_record for select to worker_c2 using (true);
-create policy subject_hook on mod_crm.contact_organization for all to worker_c2 using (true) with check (true);
-create policy subject_hook on mod_crm.interaction for all to worker_c2 using (true) with check (true);
-create policy subject_hook on mod_crm.request for all to worker_c2 using (true) with check (true);
-create policy subject_hook on mod_crm.request_event for all to worker_c2 using (true) with check (true);
+-- The hook reads, and every write it can make leaves the erased end state: no personal field and no blind index.
+-- It cannot write personal data back or reactivate a contact. Which subject a lease covers is not bound here
+-- (design 0006 §5, residual).
+create policy subject_read on mod_crm.contact for select to worker_c2 using (true);
+create policy subject_erase on mod_crm.contact for update to worker_c2 using (true) with check (status = 'erased');
+create policy subject_read on mod_crm.consent_record for select to worker_c2 using (true);
+create policy subject_read on mod_crm.organization for select to worker_c2 using (true);
+create policy subject_read on mod_crm.contact_organization for select to worker_c2 using (true);
+create policy subject_erase on mod_crm.contact_organization for delete to worker_c2 using (true);
+create policy subject_read on mod_crm.interaction for select to worker_c2 using (true);
+create policy subject_erase on mod_crm.interaction for update to worker_c2 using (true) with check (pii_summary is null);
+create policy subject_read on mod_crm.request for select to worker_c2 using (true);
+create policy subject_erase on mod_crm.request for update to worker_c2 using (true) with check (pii_detail is null);
+create policy subject_read on mod_crm.request_event for select to worker_c2 using (true);
+create policy subject_erase on mod_crm.request_event for update to worker_c2 using (true) with check (pii_note is null);
 
 -- ---------------------------------------------------------------- grants (no delete for staff except links)
 grant usage on schema mod_crm to api_rt, worker_c2;
@@ -236,8 +263,8 @@ grant update (withdrawn_at, updated_at) on mod_crm.consent_record to api_rt;
 grant update (category, status, due_on, assignee_id, pii_detail, closed_at, updated_at) on mod_crm.request to api_rt;
 grant delete on mod_crm.contact_organization to api_rt;
 
-grant select on mod_crm.contact, mod_crm.consent_record, mod_crm.contact_organization, mod_crm.interaction,
-  mod_crm.request, mod_crm.request_event to worker_c2;
+grant select on mod_crm.contact, mod_crm.organization, mod_crm.consent_record, mod_crm.contact_organization,
+  mod_crm.interaction, mod_crm.request, mod_crm.request_event to worker_c2;
 grant update (pii_name, pii_email, pii_phone, bi_email, bi_phone, status, erased_at, updated_at) on mod_crm.contact to worker_c2;
 grant update (pii_summary, updated_at) on mod_crm.interaction to worker_c2;
 grant update (pii_detail, updated_at) on mod_crm.request to worker_c2;

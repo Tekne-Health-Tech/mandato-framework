@@ -43,9 +43,11 @@ export function forbiddenStatements(sql) {
   const code = sql.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/'(?:[^']|'')*'/g, "''")
     .replace(/\breferences\s+core\.\w+\s*\(\s*(id|ibge_code)\s*\)/gi, 'references ok')   // FK to a referenceable core column (§7.2, Appendix A)
     .replace(/\bexecute\s+function\s+audit\.row_trigger\s*\(\s*\)/gi, 'execute ok')   // the audit row trigger (design 0003 §6.4)
-    // Staff checks a module may call in its policies and trigger functions (design 0006 §3). They are SECURITY DEFINER
-    // in core and read only the caller's own JWT claims and role rows; the module gains no rights in core by naming them.
-    .replace(/\bcore\.(has_permission|is_staff|recent_totp)\s*\(/gi, 'staff_check(');
+    // The staff check and the caller's id a module may use in its policies and trigger functions (design 0006 §3).
+    // core.has_permission is SECURITY DEFINER in core and reads only the caller's own claims and role rows, and it
+    // honours a disabled module; auth.uid() reads the caller's own claims. The module gains no rights by naming them.
+    .replace(/\bcore\.has_permission\s*\(/gi, 'staff_check(')
+    .replace(/\bauth\.uid\s*\(\s*\)/gi, 'caller_id()');
   return FORBIDDEN.filter(([re]) => re.test(code)).map(([, why]) => why);
 }
 
@@ -111,12 +113,25 @@ export function bootstrap(db, tenantDir, superuser = process.env.PGUSER || 'post
 // only together with its Appendix A `ref` mark.
 const REFERENCEABLE = [{ table: 'app_user', column: 'id' }, { table: 'municipality', column: 'ibge_code' }];
 
+/** A manifest may declare roles and permissions only under its own module id (design 0006 §3): otherwise a module
+ * could grant itself a core permission that the migration lint keeps it from touching. Returns the problems found. */
+export function manifestProblems(m) {
+  const own = (x) => typeof x === 'string' && x.startsWith(`${m.id}.`);
+  return [
+    ...(m.roles ?? []).filter((r) => !own(r.id)).map((r) => `role ${r.id} is outside ${m.id}`),
+    ...(m.permissions ?? []).filter((p) => !own(p.id)).map((p) => `permission ${p.id} is outside ${m.id}`),
+  ];
+}
+
 // §7.2 boot step "sync role and permission rows from manifests" (design 0006 §3): every enabled module gets its
 // module_registry row, its roles and permissions, and exactly the grants its manifest lists. A grant the manifest no
-// longer lists is removed, so narrowing a manifest narrows access. A module left out of tenant.yaml is disabled, and
-// core.has_role then ignores its roles. Seed-style write: one transaction, triggers off, as superuser.
+// longer lists is removed, so narrowing a manifest narrows access. A module left out of tenant.yaml is disabled:
+// core.has_role then ignores its roles, and its grants to core roles are removed. Seed-style write: one transaction,
+// triggers off, as superuser.
 function syncModules(db, tenantDir, superuser) {
   const mods = manifests(tenantDir);
+  const bad = mods.flatMap((m) => manifestProblems(m).map((why) => `${m.id}: ${why}`));
+  if (bad.length) throw new Error(`manifest rejected:\n${bad.join('\n')}`);
   const stmts = ['begin;', 'set local session_replication_role = replica;'];
   for (const m of mods) {
     stmts.push(`insert into core.module_registry (module_id, short, version, enabled) values (${lit(m.id)}, ${lit(m.short)}, ${lit(m.version)}, true)
@@ -132,6 +147,8 @@ function syncModules(db, tenantDir, superuser) {
   }
   const ids = mods.map((m) => lit(m.id));
   stmts.push(`update core.module_registry set enabled = false, updated_at = now() where enabled${ids.length ? ` and module_id not in (${ids.join(', ')})` : ''};`);
+  // A disabled module keeps no grant on any role: core roles would otherwise still hold its permissions.
+  stmts.push(`delete from core.role_permission rp using core.permission p where p.id = rp.permission_id and p.module_id is not null${ids.length ? ` and p.module_id not in (${ids.join(', ')})` : ''};`);
   stmts.push('commit;');
   psql(db, superuser, stmts.join('\n'));
 }
