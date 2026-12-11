@@ -359,6 +359,8 @@ fails "registration as another env is refused" node -e "$REG" "$DB" staging
 fails "env is fixed once set, even for migrator under a lease" as migrator '{}' "select audit.bind_migration('core','instance'); update core.instance set env = 'staging'"
 equals "the instance row carries env local" local sup "select env from core.instance"
 
+source ./module-crm.sh
+
 echo "# API against Postgres (design 0002 §9, test 5 and 7): operator CLI, hook, activation, staff, audit"
 ok "core-api end to end (packages/core-api/test/api-pg.test.js)" bash -c "cd $ROOT && TEST_DB=$DB node --test packages/core-api/test/api-pg.test.js 2>&1"
 psql -X -q -U postgres -d postgres -c "drop database if exists ${DB}_api" >/dev/null

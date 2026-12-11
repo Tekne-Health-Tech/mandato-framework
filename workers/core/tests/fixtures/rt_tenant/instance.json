@@ -2,7 +2,7 @@
   "version": 1,
   "slug": "rt",
   "env": "local",
-  "timezone": "America/Fortaleza",
+  "timezone": "America/Sao_Paulo",
   "tenant_root": ".",
   "connectors": [],
   "modules": [

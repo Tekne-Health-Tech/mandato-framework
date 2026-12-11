@@ -131,7 +131,7 @@ Passing this test is the release gate of design 0003 §3.4 for enabling connecto
 
 ## 10. Tests (definition of done; each written to fail first)
 
-- Cron: fields, ranges, steps, lists, Sunday 7, invalid expressions refused, dom/dow either-rule; DST gap and fold with `America/Sao_Paulo` 2018 dates and `America/New_York`; `America/Fortaleza`; 60-minute cap; unknown zone refused.
+- Cron: fields, ranges, steps, lists, Sunday 7, invalid expressions refused, dom/dow either-rule; DST gap and fold with `America/Sao_Paulo` 2018 dates and `America/New_York`; a UTC-3 zone without DST; 60-minute cap; unknown zone refused.
 - Scheduler: two schedulers on one database enqueue each minute once (`on conflict do nothing`); a disabled connector or schedule is not enqueued; `scheduler` role cannot claim, cannot read non-`sched:` jobs, cannot insert non-`sched:` jobs.
 - Worker loop: claims only its pool's queues; unknown queue left alone; heartbeat keeps a 12-minute job from being reclaimed; result → `queued` with backoff / `dead` exactly as `finish_job`; bad result code → `bad_result`; exception → `internal`; SIGTERM lets a running job finish and exits 0; SIGKILL mid-transaction leaves no rows and the job is reclaimed.
 - Sidecar: `fetch_grant` refuses missing, stale and non-connector leases; budgets per job; secret ref traversal and symlink refused; header allow-list; the secret is absent from the worker's env, mounts, logs and framework response fields; `MANDATO_FETCH` unset → connector jobs refused.

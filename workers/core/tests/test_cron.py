@@ -37,10 +37,10 @@ class ParseTest(unittest.TestCase):
 
 
 class DueTest(unittest.TestCase):
-    TZ = "America/Fortaleza"   # UTC-3, no DST
+    TZ = "America/Sao_Paulo"   # UTC-3, no DST
 
     def test_local_time(self):
-        s = parse("0 6 * * *")   # 06:00 Fortaleza = 09:00 UTC
+        s = parse("0 6 * * *")   # 06:00 São Paulo = 09:00 UTC
         got = due_minutes(s, self.TZ, utc(2026, 11, 24, 8, 58), utc(2026, 11, 24, 9, 2))
         self.assertEqual(got, [utc(2026, 11, 24, 9, 0)])
 
